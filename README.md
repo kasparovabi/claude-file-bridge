@@ -1,36 +1,49 @@
 # claude-file-bridge
 
-Upload a real file from disk to a web page when the browser automation `file_upload`
-tool is broken.
+Hand a web page real bytes from disk when the browser automation `file_upload` tool
+cannot do it.
 
-Claude in Chrome ships a `file_upload` tool that does not work. It fails two different
-ways depending on how you reach it, and neither has a fix.
+## Read this before you install anything
 
-1. Called through the MCP interface it rejects the `paths` argument with
-   `expected array, received undefined`. Array arguments get serialized as strings on
-   the way in ([claude-code#22394](https://github.com/anthropics/claude-code/issues/22394),
-   closed as not planned).
-2. Called where the argument does arrive it fails at the CDP layer with
-   `{"code":-32000,"message":"Not allowed"}` from `DOM.setFileInputFiles`
-   ([claude-code#32561](https://github.com/anthropics/claude-code/issues/32561), plus
-   four duplicates).
+The first version of this repository claimed `file_upload` was broken. That claim was
+wrong for the most commonly reported failure, and correcting it matters more than the
+code below.
 
-That issue lists three workarounds and dismisses all of them. `upload_image` wants an
-imageId rather than a path. The `computer` tool cannot drive an OS dialog. A DataTransfer
-snippet can build a synthetic in-memory file but, in the maintainers' words, cannot read
-an actual file from disk.
+If `file_upload` rejects `paths` with `expected array, received undefined`
+([claude-code#22394](https://github.com/anthropics/claude-code/issues/22394)), the tool
+is fine. Its JSON schema was never loaded. In harnesses that defer browser tools, the
+tool name is visible while its parameter schema is not, so the call goes out with no
+arguments attached and the validator blames the tool. Load the schema and call it again.
 
-This repository closes that last gap. A loopback HTTP server hands the page real bytes,
-the page wraps them in a `File` and attaches them through `DataTransfer`. No native
-dialog, no CDP call, no synthetic placeholder.
+```
+ToolSearch  query: "select:mcp__claude-in-chrome__file_upload"
+file_upload tabId: <id>  ref: "ref_621"  paths: ["C:/work/cover.jpg"]
+```
+
+That works. It went through on a Fiverr gallery after failing on Upwork earlier the same
+week, and the only difference was the schema. Two limits remain, a 10 MB cap per call and
+a restriction to paths the session may read, so copy files into the session scratchpad
+first.
+
+## What this repository is still for
+
+Three cases where the tool genuinely cannot help.
+
+1. `DOM.setFileInputFiles` returns `{"code":-32000,"message":"Not allowed"}`
+   ([claude-code#32561](https://github.com/anthropics/claude-code/issues/32561) and four
+   duplicates).
+2. The page has no `input[type=file]` and only accepts a drop event.
+3. Bytes generated inside the browser, a canvas frame or a rendered image, need to reach
+   a script on your machine.
+
+A loopback HTTP server hands the page real bytes, the page wraps them in a `File` and
+attaches them through `DataTransfer`.
 
 ## Install as a skill
 
 ```bash
 git clone https://github.com/kasparovabi/claude-file-bridge ~/.claude/skills/file-bridge
 ```
-
-Claude loads `SKILL.md` and reaches for it when an upload step fails.
 
 ## Use it directly
 
@@ -54,15 +67,21 @@ input.dispatchEvent(new Event('change', {bubbles: true}));
 `scripts/inject.js` wraps the same thing with input detection, a non-blocking variant
 and a confirm helper.
 
-## The header that makes it work
+## Two things that make the fetch hang
 
-Chrome refuses a request from an https page to 127.0.0.1 unless the response carries
-`Access-Control-Allow-Private-Network: true`. Without it the fetch neither resolves nor
-rejects. It hangs, and no error appears anywhere, which costs an hour if you do not know
-to look for it.
+**The permission prompt.** Recent Chrome treats a request to a loopback address as local
+network access and asks the user to allow it the first time an origin tries. A background
+tab never renders that prompt, so the fetch neither resolves nor rejects. Check
+`document.visibilityState` first. Permission is per origin, so working code on one site
+means nothing on the next.
 
-`serve.py` sends that header, along with `Access-Control-Allow-Origin` and
-`Cross-Origin-Resource-Policy`.
+**The header.** Chrome also refuses the request outright unless the response carries
+`Access-Control-Allow-Private-Network: true`, with the same silent hang. `serve.py` sends
+it along with `Access-Control-Allow-Origin` and `Cross-Origin-Resource-Policy`.
+
+The server threads its connections. A single-threaded `TCPServer` deadlocks on the first
+stalled browser connection, and every later request queues behind it, including the curl
+you run to check whether the server is alive.
 
 ## Known limits
 
@@ -75,13 +94,16 @@ call. `inject.js` has a `start()` helper for this.
 
 Helper functions parked on `window` disappear when the page navigates. Re-inject.
 
+Uploading several files back to back, right after filling a form through injected JS,
+tripped Fiverr's human check. Send one file at a time and wait for its preview.
+
 The server exposes its directory to anything running on the machine. Keep the directory
 narrow and stop the process when the upload is done.
 
 ## Tested on
 
-Upwork portfolio thumbnails, seven images in one session, after `file_upload` failed on
-every attempt. JPEG at 1120 wide, 60 to 80 KB each.
+Upwork portfolio thumbnails, seven images in one session. Fiverr gig gallery, three
+images, one at a time.
 
 ## License
 

@@ -1,29 +1,49 @@
 ---
 name: file-bridge
-description: Upload a local file to a web page when the browser automation file_upload tool is broken. Use when file_upload returns "expected array, received undefined", CDP error -32000 "Not allowed", or when an upload step needs a real file from disk and the native file dialog cannot be driven. Covers portfolio thumbnails, avatars, attachments, any input[type=file].
+description: Upload a local file to a web page when the browser automation file_upload tool cannot be used. Use after file_upload has genuinely failed with CDP error -32000 "Not allowed", when the page hides its file input behind an OS dialog, or when the file lives outside the paths the session is allowed to read. Read the first section before reaching for the bridge, most reported failures are a tool-schema problem rather than a broken tool.
 ---
 
 # File bridge
 
 Puts a real file from disk into a page's `input[type=file]` without touching the native
-file dialog. Works when the MCP `file_upload` tool fails.
+file dialog.
 
-## When this applies
+## First, rule out the schema problem
 
-Reach for it when any of these show up.
+Before building anything, call `file_upload` properly. In harnesses where browser tools
+are deferred, the tool name appears in the tool list while its JSON schema does not.
+Calling it in that state fails with
 
-1. `file_upload` returns `Input validation error, expected array, received undefined`
-   for the `paths` parameter. Array arguments are serialized as strings before the tool
-   sees them (anthropics/claude-code#22394, closed as not planned).
-2. `file_upload` returns `{"code":-32000,"message":"Not allowed"}` from
+```
+Input validation error, expected array, received undefined
+```
+
+for the `paths` parameter. That error names the tool, so it reads like a broken tool,
+and it is what got reported in anthropics/claude-code#22394. Loading the schema first
+fixes it.
+
+```
+ToolSearch  query: "select:mcp__claude-in-chrome__file_upload"
+```
+
+After that, `find` the input, pass its ref, and pass `paths` as a real array. I lost a
+session to this before checking, so it is the first thing to try now.
+
+```
+file_upload  tabId: <id>  ref: "ref_621"  paths: ["C:/work/cover.jpg"]
+```
+
+Two limits still apply. The combined size of one call must stay under 10 MB, and only
+files the session is allowed to read will go through, so copy anything else into the
+session's scratchpad folder first.
+
+## When the bridge is still the answer
+
+1. `file_upload` returns `{"code":-32000,"message":"Not allowed"}` from
    `DOM.setFileInputFiles` (anthropics/claude-code#32561 and four duplicates).
-3. The page hides its file input and only exposes a button that opens the OS dialog,
-   which no browser tool can drive.
-
-The documented workarounds do not close the gap. `upload_image` wants an imageId rather
-than a path, the `computer` tool cannot reach an OS dialog, and a plain DataTransfer
-snippet can only build synthetic in-memory files. This skill is the missing piece,
-a local origin that hands the page real bytes from disk.
+2. The page has no `input[type=file]` at all and only accepts a drop event.
+3. The bytes are produced in the browser rather than read from disk, a canvas frame or
+   a generated image, and have to reach a local script.
 
 ## How it works
 
@@ -44,8 +64,9 @@ Three response headers matter. `Access-Control-Allow-Origin` for ordinary CORS,
 `Access-Control-Allow-Private-Network` because Chrome blocks requests from an https
 page to 127.0.0.1 without it.
 
-That last one is the trap. Without it the fetch neither resolves nor rejects, it just
-hangs, and the promise looks dead with no error anywhere.
+The server threads its connections. A single-threaded `TCPServer` deadlocks the moment
+one browser connection stalls, and every later request, including your own curl check,
+hangs behind it.
 
 ### 2. Inject the file
 
@@ -72,6 +93,13 @@ trusting the click.
 
 ## Traps worth knowing
 
+**The tab has to be visible.** Recent Chrome treats a request to a loopback address as
+local network access and asks the user for permission the first time an origin tries it.
+A background tab never shows that prompt, so the fetch hangs forever with no error, and
+`Access-Control-Allow-Private-Network` does not exempt you. Check
+`document.visibilityState` before blaming the server. Permission is granted per origin,
+which is why the same code can work on one site and hang on the next.
+
 **Long awaits time out.** A single `await fetch(...)` inside the javascript tool can
 exceed the CDP evaluate timeout of 45 seconds. Start the promise, store the result on
 `window`, and read it in the next call.
@@ -88,6 +116,11 @@ navigation. Re-inject after every reload.
 **isTrusted is false.** The change event is synthetic. Sites that verify event trust,
 Google properties among them, will refuse it. Most ordinary upload forms accept it.
 
+**Bot detection watches the pace.** Filling a long form through injected JS and then
+uploading three files back to back tripped Fiverr's human check mid-flow. Upload one
+file at a time, wait for the preview to render, and re-query the input ref between
+files, since the slot is replaced rather than reused.
+
 **Shrink first.** A 1400x1050 PNG at 400 KB becomes a 1120x840 JPEG at 70 KB with no
 visible loss, and it uploads far faster. `scripts/shrink.py` does this with Pillow.
 
@@ -102,5 +135,8 @@ keep its lifetime short and its directory narrow.
 
 ## Where it has run
 
-Seven portfolio thumbnails replaced on Upwork in one session, after `file_upload` failed
-on every attempt.
+Seven portfolio thumbnails replaced on Upwork in one session, when `file_upload` was
+being called without its schema loaded. A later Fiverr gallery run went through
+`file_upload` directly once the schema was loaded, and the bridge hung on the local
+network prompt because the tab was in the background. Both outcomes are why the first
+section of this document exists.

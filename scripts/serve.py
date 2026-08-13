@@ -43,8 +43,11 @@ def main():
     if not os.path.isdir(directory):
         sys.exit("not a directory, %s" % directory)
 
-    socketserver.TCPServer.allow_reuse_address = True
-    with socketserver.TCPServer((args.host, args.port), build_handler(directory)) as httpd:
+    class Server(socketserver.ThreadingTCPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    with Server((args.host, args.port), build_handler(directory)) as httpd:
         print("serving %s on http://%s:%d" % (directory, args.host, args.port), flush=True)
         try:
             httpd.serve_forever()
